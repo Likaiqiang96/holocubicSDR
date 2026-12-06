@@ -60,6 +60,7 @@ static uint8_t s_wf[WF_H][W];           /* waterfall ring, 8-bit colour codes */
 static uint16_t s_status[STATUS_H * W]; /* status bar canvas */
 static uint16_t s_hist[256];
 static uint16_t s_line[W];
+static uint16_t s_batch[8 * W]; /* 8-row SPI batch to cut transaction overhead */
 static uint8_t s_col[W];
 static uint8_t s_hold[W];              /* peak-hold trace, normalised 0..255 */
 static uint8_t s_hold_px[W];           /* hold height in spectrum pixels */
@@ -114,10 +115,12 @@ static int s_settle;        /* frames to skip after a retune/gain change */
 #define BT_HOP_ROWS     80
 #define BT_ROW_US       10000 /* one waterfall row per 10 ms -> 0.8 s history */
 #define BT_WF_H         48
-#define BT_DRAW_US      150000
+#define BT_DRAW_US      45000
 
 static int s_bt_threshold = BT_THRESHOLD_DB;
 static uint32_t s_bt_k_q8 = 4058; /* 10^(threshold/10) * 256 */
+static uint32_t s_bt_disp[FFT_N]; /* power sum for the display path */
+static int s_bt_disp_n;
 static unsigned s_bt_clipped;
 static bool s_bt_mode;
 static uint16_t s_bt_occ[BT_CHANNELS];
@@ -134,7 +137,6 @@ static int s_save_gain = 56;
 
 static void apply_rate(void);
 static void bt_draw(void);
-static void bt_spectrum(void);
 
 
 /* ------------------------------------------------------------------ colours */
@@ -279,7 +281,11 @@ static void draw_status(unsigned fps) {
     }
 
     holo_display_set_window(0, 0, W, STATUS_H);
-    for (int r = 0; r < STATUS_H; r++) holo_display_write_pixels(&s_status[r * W], W);
+    for (int r = 0; r < STATUS_H; r += 8) {
+        int n = STATUS_H - r < 8 ? STATUS_H - r : 8;
+        memcpy(s_batch, &s_status[r * W], (size_t)n * W * sizeof(uint16_t));
+        holo_display_write_pixels(s_batch, (size_t)n * W);
+    }
 }
 
 static void draw_spectrum(void) {
@@ -287,38 +293,46 @@ static void draw_spectrum(void) {
         s_hold_px[x] = (uint8_t)(((unsigned)s_hold[x] * SPEC_H) / 255);
 
     holo_display_set_window(0, SPEC_Y, W, SPEC_H);
-    for (int r = 0; r < SPEC_H; r++) {
-        /* Vertical gradient: blue at the baseline, red at the top. */
-        uint16_t bar = jet((uint8_t)(255 - (r * 255) / (SPEC_H - 1)));
-        int from_bottom = SPEC_H - 1 - r;
-        bool grid = (r % 18 == 17);
-        for (int x = 0; x < W; x++) {
-            int h = (s_col[x] * SPEC_H) / 255;
-            uint16_t c;
-            if (from_bottom < h)
-                c = bar;
-            else if (s_hold_on && from_bottom == s_hold_px[x] && s_hold_px[x] > 1)
-                c = C_HOLD;
-            else
-                c = grid ? C_GRID : C_BG;
-            s_line[x] = c;
+    for (int r = 0; r < SPEC_H;) {
+        int n = 0;
+        for (; r < SPEC_H && n < 8; r++, n++) {
+            /* Vertical gradient: blue at the baseline, red at the top. */
+            uint16_t bar = jet((uint8_t)(255 - (r * 255) / (SPEC_H - 1)));
+            int from_bottom = SPEC_H - 1 - r;
+            bool grid = (r % 18 == 17);
+            uint16_t *dst = &s_batch[n * W];
+            for (int x = 0; x < W; x++) {
+                int h = (s_col[x] * SPEC_H) / 255;
+                uint16_t c;
+                if (from_bottom < h)
+                    c = bar;
+                else if (s_hold_on && from_bottom == s_hold_px[x] && s_hold_px[x] > 1)
+                    c = C_HOLD;
+                else
+                    c = grid ? C_GRID : C_BG;
+                dst[x] = c;
+            }
+            /* Peak marker: dashed vertical line one pixel wide. */
+            if ((r & 3) == 0) dst[s_peak_col] = C_PEAK;
+            else if (dst[s_peak_col] == C_BG) dst[s_peak_col] = C_MARK;
+            dst[W / 2] = C_MARK;
         }
-        /* Peak marker: dashed vertical line one pixel wide. */
-        if ((r & 3) == 0) s_line[s_peak_col] = C_PEAK;
-        else if (s_line[s_peak_col] == C_BG) s_line[s_peak_col] = C_MARK;
-        s_line[W / 2] = C_MARK;
-        holo_display_write_pixels(s_line, W);
+        holo_display_write_pixels(s_batch, (size_t)n * W);
     }
 }
 
 static void draw_waterfall(void) {
     holo_display_set_window(0, WF_Y, W, WF_H);
-    for (int r = 0; r < WF_H; r++) {
-        /* Newest sample at the top, older rows pushed downwards. */
-        const uint8_t *row = s_wf[(s_wf_head - 1 - r + 2 * WF_H) % WF_H];
-        for (int x = 0; x < W; x++) s_line[x] = jet(row[x]);
-        s_line[W / 2] = rgb565(110, 110, 110);
-        holo_display_write_pixels(s_line, W);
+    for (int r = 0; r < WF_H;) {
+        int n = 0;
+        for (; r < WF_H && n < 8; r++, n++) {
+            /* Newest sample at the top, older rows pushed downwards. */
+            const uint8_t *row = s_wf[(s_wf_head - 1 - r + 2 * WF_H) % WF_H];
+            uint16_t *dst = &s_batch[n * W];
+            for (int x = 0; x < W; x++) dst[x] = jet(row[x]);
+            dst[W / 2] = rgb565(110, 110, 110);
+        }
+        holo_display_write_pixels(s_batch, (size_t)n * W);
     }
 }
 
@@ -523,6 +537,10 @@ static void bt_capture(spectrum_dc_t *dc, int *peak_bin, uint32_t *peak_score, i
         s_fft[2 * j] = clamp16((i * s_window[j]) >> 9);
         s_fft[2 * j + 1] = clamp16((q * s_window[j]) >> 9);
     }
+    if (peak_sample >= CLIP_LEVEL) {
+        s_bt_clipped++;
+        return;
+    }
     spectrum_fft_poll(s_fft, FFT_N, dsps_fft_w_table_sc16, poll_noop, NULL);
     spectrum_dc_apply(dc, s_fft, FFT_N);
 
@@ -532,6 +550,7 @@ static void bt_capture(spectrum_dc_t *dc, int *peak_bin, uint32_t *peak_score, i
     for (int j = 0; j < FFT_N; j++) {
         uint32_t p = spectrum_complex_power(s_fft[2 * j], s_fft[2 * j + 1]);
         s_accum[bin] = p;
+        s_bt_disp[bin] += p;
         if (bin_offset(bin) > -4 && bin_offset(bin) < 4) { /* DC / LO */ }
         else if (p > maxp) {
             maxp = p;
@@ -545,11 +564,8 @@ static void bt_capture(spectrum_dc_t *dc, int *peak_bin, uint32_t *peak_score, i
         bin ^= bit;
     }
 
-    if (peak_sample >= CLIP_LEVEL) {
-        s_bt_clipped++;
-        return;
-    }
     if (!maxp) return;
+    s_bt_disp_n++;
 
     /* Median of the window around the peak (linear power). */
     uint32_t vals[2 * BT_WINDOW_BINS + 1];
@@ -623,66 +639,46 @@ static void bt_step(spectrum_dc_t *dc) {
 
     if (t0 - s_bt_draw_us >= BT_DRAW_US) {
         s_bt_draw_us = t0;
-        bt_spectrum();
-        memcpy(s_wf[s_wf_head], s_col, W);
-        s_wf_head = (s_wf_head + 1) % WF_H;
-        bt_draw();
+        if (s_bt_disp_n) {
+            for (int b = 0; b < FFT_N; b++)
+                s_codes[b] = spectrum_power_code(s_bt_disp[b] / (uint32_t)s_bt_disp_n);
+            memset(s_bt_disp, 0, sizeof(s_bt_disp));
+            s_bt_disp_n = 0;
+            measure();
+            memcpy(s_wf[s_wf_head], s_col, W);
+            s_wf_head = (s_wf_head + 1) % WF_H;
+            bt_draw();
+        }
     }
 }
 
 /* Spectrum for the BT screen: per-frame auto scale, no temporal baseline.
  * It shows the live band (WiFi channels included) behind the hop map. */
-static void bt_spectrum(void) {
-    static uint16_t hist[256];
-    int col[W];
-    memset(hist, 0, sizeof(hist));
-    for (int x = 0; x < W; x++) {
-        int s0 = s_bin0[x], s1 = s_bin0[x + 1];
-        if (s1 <= s0) s1 = s0 + 1;
-        int m = 0;
-        for (int s = s0; s < s1; s++) {
-            int b = s < 0 ? s + FFT_N : (s >= FFT_N ? s - FFT_N : s);
-            if (bin_offset(b) > -4 && bin_offset(b) < 4) continue;
-            if (s_codes[b] > m) m = s_codes[b];
-        }
-        col[x] = m;
-        hist[m]++;
-    }
-    int target = W / 10, acc = 0, ref = 0;
-    for (int c = 0; c < 256; c++) {
-        acc += hist[c];
-        if (acc >= target) {
-            ref = c;
-            break;
-        }
-    }
-    for (int x = 0; x < W; x++) {
-        int v = (col[x] - ref - 2) * 255 / 45;
-        s_col[x] = v < 0 ? 0 : (v > 255 ? 255 : v);
-    }
-}
-
 static void bt_draw_map(void) {
     static const int adv_ch[3] = {0, 24, 60}; /* 2402 / 2426 / 2462 MHz */
     /* Same orientation as the main waterfall: newest row on top, time
      * scrolling downwards, frequency on the horizontal axis. */
     holo_display_set_window(0, BT_HOP_Y, W, BT_HOP_ROWS);
-    for (int r = 0; r < BT_HOP_ROWS; r++) {
-        const uint8_t *row = s_bt_wf[(s_bt_row_head - r + 2 * BT_HOP_ROWS) % BT_HOP_ROWS];
-        for (int x = 0; x < W; x++) {
-            int ch = x * BT_CHANNELS / W;
-            bool on = (row[ch >> 3] >> (ch & 7)) & 1u;
-            bool adv = ch == adv_ch[0] || ch == adv_ch[1] || ch == adv_ch[2];
-            uint16_t c;
-            if (on)
-                c = adv ? rgb565(255, 220, 80) : rgb565(90, 255, 150);
-            else if (adv)
-                c = rgb565(66, 58, 18);
-            else
-                c = C_BG;
-            s_line[x] = c;
+    for (int r = 0; r < BT_HOP_ROWS;) {
+        int n = 0;
+        for (; r < BT_HOP_ROWS && n < 8; r++, n++) {
+            const uint8_t *row = s_bt_wf[(s_bt_row_head - r + 2 * BT_HOP_ROWS) % BT_HOP_ROWS];
+            uint16_t *dst = &s_batch[n * W];
+            for (int x = 0; x < W; x++) {
+                int ch = x * BT_CHANNELS / W;
+                bool on = (row[ch >> 3] >> (ch & 7)) & 1u;
+                bool adv = ch == adv_ch[0] || ch == adv_ch[1] || ch == adv_ch[2];
+                uint16_t c;
+                if (on)
+                    c = adv ? rgb565(255, 220, 80) : rgb565(90, 255, 150);
+                else if (adv)
+                    c = rgb565(66, 58, 18);
+                else
+                    c = C_BG;
+                dst[x] = c;
+            }
         }
-        holo_display_write_pixels(s_line, W);
+        holo_display_write_pixels(s_batch, (size_t)n * W);
     }
 }
 
@@ -705,11 +701,15 @@ static void bt_draw(void) {
 
     /* Short waterfall above the hop map. */
     holo_display_set_window(0, WF_Y, W, BT_WF_H);
-    for (int r = 0; r < BT_WF_H; r++) {
-        const uint8_t *row = s_wf[(s_wf_head - 1 - r + 2 * WF_H) % WF_H];
-        for (int x = 0; x < W; x++) s_line[x] = jet(row[x]);
-        s_line[W / 2] = rgb565(110, 110, 110);
-        holo_display_write_pixels(s_line, W);
+    for (int r = 0; r < BT_WF_H;) {
+        int n = 0;
+        for (; r < BT_WF_H && n < 8; r++, n++) {
+            const uint8_t *row = s_wf[(s_wf_head - 1 - r + 2 * WF_H) % WF_H];
+            uint16_t *dst = &s_batch[n * W];
+            for (int x = 0; x < W; x++) dst[x] = jet(row[x]);
+            dst[W / 2] = rgb565(110, 110, 110);
+        }
+        holo_display_write_pixels(s_batch, (size_t)n * W);
     }
 
     bt_draw_map();
@@ -747,6 +747,8 @@ static void bt_enter(void) {
     s_freeze = false;
     s_base_valid = false;
     s_bt_mode = true;
+    memset(s_bt_disp, 0, sizeof(s_bt_disp));
+    s_bt_disp_n = 0;
     printf("OK T 1 center=%u rate=%u gain=%d threshold=%d\n", s_center_mhz,
            s_rate_hz / 1000000u, BT_GAIN, s_bt_threshold);
 }

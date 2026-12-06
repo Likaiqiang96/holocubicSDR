@@ -28,7 +28,7 @@
 #define LCD_SPI_HZ (60 * 1000 * 1000)
 
 static spi_device_handle_t s_spi;
-static uint8_t s_dma[1024] __attribute__((aligned(4)));
+static uint8_t s_dma[8192] __attribute__((aligned(4))); /* 4096 px batch */
 static bool s_inited;
 
 /* Small transfers use the inline TX FIFO, larger ones use DMA. */
