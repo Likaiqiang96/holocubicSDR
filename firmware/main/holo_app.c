@@ -77,7 +77,7 @@ static uint8_t *s_codes; /* bin-ordered power codes, FFT_N entries */
 static unsigned s_center_mhz = 2440;
 static unsigned s_clock = 1; /* dump clock: 0 = 16, 1 = 80, 2 = 40 MS/s */
 static unsigned s_rate_hz = 40000000u;
-static unsigned s_view_hz = 60000000u; /* displayed span, <= sample rate */
+static unsigned s_view_hz = 40000000u; /* displayed span, <= sample rate */
 static int s_db_range = DEFAULT_DB_RANGE;
 static bool s_hold_on;
 static bool s_freeze; /* pause acquisition so a photo shows one coherent frame */
