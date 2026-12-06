@@ -82,7 +82,9 @@ static bool s_hold_on;
 static bool s_freeze; /* pause acquisition so a photo shows one coherent frame */
 static bool s_clipped; /* last frame touched the ADC rails */
 static int s_gain_ceiling = 56; /* gain to return to after an automatic back-off */
+static bool s_clip_heavy; /* many rail samples -> bigger gain step */
 static int s_clip_run;
+static int64_t s_last_backoff_us;
 static int64_t s_last_clip_us;
 static bool s_clip_recent; /* a frame was dropped recently */
 
@@ -140,6 +142,7 @@ static int s_save_gain = 56;
 static void apply_rate(void);
 static void bt_draw(void);
 static void gain_backoff(void);
+static void gain_backoff_steps(int db);
 static void gain_recover(int64_t now);
 
 
@@ -525,6 +528,7 @@ static bool process_one_frame(spectrum_dc_t *dc) {
     for (int b = 0; b < FFT_N; b++) s_codes[b] = spectrum_power_code(s_accum[b] / AVG_CAPTURES);
     /* A few rail samples are normal; a real overload saturates many. */
     s_clipped = clip_samples >= 16;
+    s_clip_heavy = clip_samples >= 96;
     return true;
 }
 
@@ -565,6 +569,7 @@ static void bt_capture(spectrum_dc_t *dc, int *peak_bin, uint32_t *peak_score, i
     }
     if (clip_samples >= 16) {
         s_bt_clipped++;
+        gain_backoff_steps(clip_samples >= 96 ? 8 : 4);
         return;
     }
     spectrum_fft_poll(s_fft, FFT_N, dsps_fft_w_table_sc16, poll_noop, NULL);
@@ -956,20 +961,28 @@ static void console_init(void) {
  * are dropped (they smear energy across the band), so a high clip rate turns
  * into a frozen display. Back off the manual gain instead, and creep back up
  * once the band has been quiet for a while. */
-static void gain_backoff(void) {
+static void gain_backoff_steps(int db) {
     if (sdr_gain_is_agc()) return;
-    int g = sdr_gain_get() - 2;
-    if (g < 10) g = 10;
+    int64_t now = esp_timer_get_time();
+    if (now - s_last_backoff_us < 80000) return; /* at most ~12 steps/s */
+    s_last_backoff_us = now;
+    int g = sdr_gain_get() - db;
+    if (g < 6) g = 6;
     if (g == sdr_gain_get()) return;
     sdr_set_gain(g);
     s_base_valid = false;
-    s_settle = 2;
+    s_settle = 1;
 }
 
+static void gain_backoff(void) { gain_backoff_steps(3); }
+
 static void gain_recover(int64_t now) {
+    static int64_t last_us;
     if (sdr_gain_is_agc()) return;
     if (sdr_gain_get() >= s_gain_ceiling) return;
-    if (now - s_last_clip_us < 15000000) return; /* 15 s of calm */
+    if (now - s_last_clip_us < 10000000) return; /* 10 s of calm */
+    if (now - last_us < 4000000) return;         /* +1 dB every 4 s */
+    last_us = now;
     sdr_set_gain(sdr_gain_get() + 1);
 }
 
@@ -1063,14 +1076,13 @@ void holo_app_start(void) {
             clip_frames++;
             s_clip_recent = true;
             s_last_clip_us = esp_timer_get_time();
-            if (++s_clip_run >= 2) {
-                gain_backoff();
-                s_clip_run = 0;
-            }
+            /* Converge in a few frames, not seconds: a hard overload gets a
+             * bigger step. Skipped frames mean the screen would otherwise
+             * look frozen until the gain finally settles. */
+            gain_backoff_steps(s_clip_heavy ? 8 : 4);
             vTaskDelay(1);
             continue;
         }
-        s_clip_run = 0;
 
         measure();
         memcpy(s_wf[s_wf_head], s_col, W);
@@ -1091,10 +1103,10 @@ void holo_app_start(void) {
             log_t0 = now;
             s_clip_recent = false;
             gain_recover(now);
-            printf("[sdr] fps=%u capfail=%u clipped=%u F=%uM R=%uM pk=%d.%dM snr=%ddB nf=%d min=%d max=%d heap=%u\n",
-                   fps, capture_fail, clip_frames, s_center_mhz, s_rate_hz / 1000000u,
-                   s_peak_khz / 1000, (s_peak_khz % 1000) / 100, s_peak_db, s_floor_db, s_min_db,
-                   s_max_db, (unsigned)esp_get_free_heap_size());
+            printf("[sdr] fps=%u capfail=%u clipped=%u g=%d F=%uM R=%uM pk=%d.%dM snr=%ddB nf=%d heap=%u\n",
+                   fps, capture_fail, clip_frames, sdr_gain_get(), s_center_mhz,
+                   s_rate_hz / 1000000u, s_peak_khz / 1000, (s_peak_khz % 1000) / 100, s_peak_db,
+                   s_floor_db, (unsigned)esp_get_free_heap_size());
         }
         /* Let the idle task run or the task watchdog fires every few seconds. */
         vTaskDelay(1);
