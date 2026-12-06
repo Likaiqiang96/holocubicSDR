@@ -92,6 +92,50 @@ static uint8_t s_base[W];   /* per-column noise baseline, dB codes */
 static bool s_base_valid;
 static unsigned s_frame_no;
 static int s_settle;        /* frames to skip after a retune/gain change */
+/* ------------------------------------------------------- Bluetooth mode ---
+ * Classic BR/EDR hops 1600 times per second over 79 x 1 MHz channels, far
+ * faster than this display can sample. What the device *can* do is run the
+ * capture loop without drawing, detect bursts above the noise floor and plot
+ * the recent time/frequency hits in the bottom third of the screen: BLE
+ * advertising and connection events (>= 7.5 ms apart) show up as individual
+ * dots, classic traffic shows up as a uniform spread across all channels.
+ *
+ * The normal spectrum and a shorter waterfall stay on top, so the mode is
+ * self-contained: no PC, no IMU. */
+#define BT_CENTER_MHZ   2440
+#define BT_CLOCK        1    /* 80 MS/s -> 80 MHz span covers 2400..2480 */
+#define BT_GAIN         60   /* 80 MS/s: keep noise above the LSB floor */
+#define BT_CHANNELS     79   /* 2402..2480 MHz, 1 MHz per channel */
+#define BT_BASE_KHZ     2402000
+/* A single-bin max over 2048 noise bins sits ~21 dB above the median by
+ * chance, so the detector threshold has to be well above that. */
+#define BT_THRESHOLD_DB 12
+#define BT_HOP_Y        160
+#define BT_HOP_ROWS     80
+#define BT_ROW_US       10000 /* one waterfall row per 10 ms -> 0.8 s history */
+#define BT_WF_H         48
+#define BT_DRAW_US      150000
+
+static int s_bt_threshold = BT_THRESHOLD_DB;
+static uint32_t s_bt_k_q8 = 4058; /* 10^(threshold/10) * 256 */
+static unsigned s_bt_clipped;
+static bool s_bt_mode;
+static uint16_t s_bt_occ[BT_CHANNELS];
+static unsigned s_bt_frames, s_bt_frames_win;
+static unsigned s_bt_hits, s_bt_hits_win;
+static unsigned s_bt_fps, s_bt_hps;
+static unsigned s_bt_ch_min = 99, s_bt_ch_max = 0, s_bt_ch_sum;
+static int s_bt_last_ch = -1;
+static int64_t s_bt_draw_us, s_bt_log_us, s_bt_row_us;
+static uint8_t s_bt_wf[BT_HOP_ROWS][10]; /* one bit per channel, per row */
+static int s_bt_row_head;
+static unsigned s_save_mhz = 2437, s_save_clock = 2;
+static int s_save_gain = 56;
+
+static void apply_rate(void);
+static void bt_draw(void);
+static void bt_spectrum(void);
+
 
 /* ------------------------------------------------------------------ colours */
 
@@ -446,6 +490,279 @@ static bool process_one_frame(spectrum_dc_t *dc) {
     return true;
 }
 
+
+/* -------------------------------------------------------- Bluetooth mode */
+
+/* One raw capture -> FFT -> power, then a burst search.
+ *
+ * Detection works on *linear* power, not the log power codes: at 80 MS/s a
+ * single noise bin is only one or two LSBs, so 20*log10(power) is quantised
+ * into 6 dB steps and a global median would report a "peak" in every frame.
+ *
+ * A burst is scored as (peak power) / (median power of a +-2 MHz window
+ * around it). A 1 MHz Bluetooth packet stands out against that window;
+ * a 20 MHz WiFi channel mostly fills it, so it scores lower. DC/LO bins at
+ * the 2440 MHz centre are skipped, and clipped frames are dropped. */
+#define BT_WINDOW_BINS 51 /* +-2 MHz at 80 MS/s (39 kHz per bin) */
+
+static void bt_capture(spectrum_dc_t *dc, int *peak_bin, uint32_t *peak_score, int *peak_ch) {
+    *peak_bin = 0;
+    *peak_score = 0;
+    *peak_ch = -1;
+    unsigned elapsed = 0;
+    if (!sdr_capture_raw(FFT_N, BT_CLOCK, &elapsed)) return;
+    const uint32_t *w = sdr_samples();
+
+    int peak_sample = 0;
+    for (int j = 0; j < FFT_N; j++) {
+        int32_t i = ((int32_t)(w[j] << 22)) >> 22;
+        int32_t q = ((int32_t)(w[j] << 12)) >> 22;
+        int ai = i < 0 ? -i : i, aq = q < 0 ? -q : q;
+        if (ai > peak_sample) peak_sample = ai;
+        if (aq > peak_sample) peak_sample = aq;
+        s_fft[2 * j] = clamp16((i * s_window[j]) >> 9);
+        s_fft[2 * j + 1] = clamp16((q * s_window[j]) >> 9);
+    }
+    spectrum_fft_poll(s_fft, FFT_N, dsps_fft_w_table_sc16, poll_noop, NULL);
+    spectrum_dc_apply(dc, s_fft, FFT_N);
+
+    unsigned bin = 0;
+    uint32_t maxp = 0;
+    int max_b = 0;
+    for (int j = 0; j < FFT_N; j++) {
+        uint32_t p = spectrum_complex_power(s_fft[2 * j], s_fft[2 * j + 1]);
+        s_accum[bin] = p;
+        if (bin_offset(bin) > -4 && bin_offset(bin) < 4) { /* DC / LO */ }
+        else if (p > maxp) {
+            maxp = p;
+            max_b = bin;
+        }
+        unsigned bit = FFT_N >> 1;
+        while (bin & bit) {
+            bin ^= bit;
+            bit >>= 1;
+        }
+        bin ^= bit;
+    }
+
+    if (peak_sample >= CLIP_LEVEL) {
+        s_bt_clipped++;
+        return;
+    }
+    if (!maxp) return;
+
+    /* Median of the window around the peak (linear power). */
+    uint32_t vals[2 * BT_WINDOW_BINS + 1];
+    int n = 0;
+    int base = bin_offset(max_b);
+    for (int d = -BT_WINDOW_BINS; d <= BT_WINDOW_BINS; d++) {
+        int off = base + d;
+        if (off > -4 && off < 4) continue;
+        if (off < -(FFT_N / 2) || off >= FFT_N / 2) continue;
+        int b = off < 0 ? off + FFT_N : off;
+        vals[n++] = s_accum[b];
+    }
+    if (n < 8) return;
+    for (int i = 1; i < n; i++) {
+        uint32_t v = vals[i];
+        int j = i - 1;
+        while (j >= 0 && vals[j] > v) {
+            vals[j + 1] = vals[j];
+            j--;
+        }
+        vals[j + 1] = v;
+    }
+    uint32_t med = vals[n / 2];
+    if (!med) med = 1;
+
+    *peak_bin = max_b;
+    *peak_score = (uint32_t)(((uint64_t)maxp << 8) / med);
+    *peak_ch = (int)((bin_offset(max_b) * (int64_t)s_rate_hz / FFT_N + (int64_t)s_center_mhz * 1000000 -
+                      (int64_t)BT_BASE_KHZ * 1000) /
+                     1000000);
+}
+
+static void bt_map_mark(int ch) { s_bt_wf[s_bt_row_head][ch >> 3] |= (uint8_t)(1u << (ch & 7)); }
+
+static void bt_map_advance(int64_t now) {
+    if (!s_bt_row_us) s_bt_row_us = now;
+    int steps = (int)((now - s_bt_row_us) / BT_ROW_US);
+    if (steps <= 0) return;
+    if (steps > BT_HOP_ROWS) steps = BT_HOP_ROWS;
+    for (int i = 0; i < steps; i++) {
+        s_bt_row_head = (s_bt_row_head + 1) % BT_HOP_ROWS;
+        memset(s_bt_wf[s_bt_row_head], 0, sizeof(s_bt_wf[0]));
+    }
+    s_bt_row_us += (int64_t)steps * BT_ROW_US;
+}
+
+static void bt_step(spectrum_dc_t *dc) {
+    int64_t t0 = esp_timer_get_time();
+    int best_bin = 0, ch = -1;
+    uint32_t score = 0;
+    bt_capture(dc, &best_bin, &score, &ch);
+    s_bt_frames++;
+    s_bt_frames_win++;
+    bt_map_advance(t0);
+
+    if (ch >= 0 && ch < BT_CHANNELS && score >= s_bt_k_q8) {
+        if (s_bt_occ[ch] < 60000) s_bt_occ[ch]++;
+        s_bt_last_ch = ch;
+        if ((unsigned)ch < s_bt_ch_min) s_bt_ch_min = ch;
+        if ((unsigned)ch > s_bt_ch_max) s_bt_ch_max = ch;
+        s_bt_ch_sum += (unsigned)ch;
+        bt_map_mark(ch);
+        s_bt_hits++;
+        s_bt_hits_win++;
+    }
+
+    /* Occupancy fades so the status reflects recent activity, not history. */
+    if ((s_bt_frames & 31) == 0)
+        for (int c = 0; c < BT_CHANNELS; c++)
+            if (s_bt_occ[c]) s_bt_occ[c]--;
+
+    if (t0 - s_bt_draw_us >= BT_DRAW_US) {
+        s_bt_draw_us = t0;
+        bt_spectrum();
+        memcpy(s_wf[s_wf_head], s_col, W);
+        s_wf_head = (s_wf_head + 1) % WF_H;
+        bt_draw();
+    }
+}
+
+/* Spectrum for the BT screen: per-frame auto scale, no temporal baseline.
+ * It shows the live band (WiFi channels included) behind the hop map. */
+static void bt_spectrum(void) {
+    static uint16_t hist[256];
+    int col[W];
+    memset(hist, 0, sizeof(hist));
+    for (int x = 0; x < W; x++) {
+        int s0 = s_bin0[x], s1 = s_bin0[x + 1];
+        if (s1 <= s0) s1 = s0 + 1;
+        int m = 0;
+        for (int s = s0; s < s1; s++) {
+            int b = s < 0 ? s + FFT_N : (s >= FFT_N ? s - FFT_N : s);
+            if (bin_offset(b) > -4 && bin_offset(b) < 4) continue;
+            if (s_codes[b] > m) m = s_codes[b];
+        }
+        col[x] = m;
+        hist[m]++;
+    }
+    int target = W / 10, acc = 0, ref = 0;
+    for (int c = 0; c < 256; c++) {
+        acc += hist[c];
+        if (acc >= target) {
+            ref = c;
+            break;
+        }
+    }
+    for (int x = 0; x < W; x++) {
+        int v = (col[x] - ref - 2) * 255 / 45;
+        s_col[x] = v < 0 ? 0 : (v > 255 ? 255 : v);
+    }
+}
+
+static void bt_draw_map(void) {
+    static const int adv_ch[3] = {0, 24, 60}; /* 2402 / 2426 / 2462 MHz */
+    /* Same orientation as the main waterfall: newest row on top, time
+     * scrolling downwards, frequency on the horizontal axis. */
+    holo_display_set_window(0, BT_HOP_Y, W, BT_HOP_ROWS);
+    for (int r = 0; r < BT_HOP_ROWS; r++) {
+        const uint8_t *row = s_bt_wf[(s_bt_row_head - r + 2 * BT_HOP_ROWS) % BT_HOP_ROWS];
+        for (int x = 0; x < W; x++) {
+            int ch = x * BT_CHANNELS / W;
+            bool on = (row[ch >> 3] >> (ch & 7)) & 1u;
+            bool adv = ch == adv_ch[0] || ch == adv_ch[1] || ch == adv_ch[2];
+            uint16_t c;
+            if (on)
+                c = adv ? rgb565(255, 220, 80) : rgb565(90, 255, 150);
+            else if (adv)
+                c = rgb565(66, 58, 18);
+            else
+                c = C_BG;
+            s_line[x] = c;
+        }
+        holo_display_write_pixels(s_line, W);
+    }
+}
+
+static void bt_draw(void) {
+    char buf[32];
+    for (int i = 0; i < STATUS_H * W; i++) s_status[i] = C_STATUS;
+    snprintf(buf, sizeof(buf), "BT %uM %uM/S", s_center_mhz, s_rate_hz / 1000000u);
+    status_text(4, 3, buf, rgb565(120, 220, 255));
+    snprintf(buf, sizeof(buf), "%uFR/S", s_bt_fps);
+    status_text(178, 3, buf, C_TEXT2);
+    snprintf(buf, sizeof(buf), "HITS %u", s_bt_hits);
+    status_text(4, 12, buf, C_PEAK);
+    snprintf(buf, sizeof(buf), "%u/S", s_bt_hps);
+    status_text(102, 12, buf, C_PEAK);
+
+    holo_display_set_window(0, 0, W, STATUS_H);
+    for (int r = 0; r < STATUS_H; r++) holo_display_write_pixels(&s_status[r * W], W);
+
+    draw_spectrum();
+
+    /* Short waterfall above the hop map. */
+    holo_display_set_window(0, WF_Y, W, BT_WF_H);
+    for (int r = 0; r < BT_WF_H; r++) {
+        const uint8_t *row = s_wf[(s_wf_head - 1 - r + 2 * WF_H) % WF_H];
+        for (int x = 0; x < W; x++) s_line[x] = jet(row[x]);
+        s_line[W / 2] = rgb565(110, 110, 110);
+        holo_display_write_pixels(s_line, W);
+    }
+
+    bt_draw_map();
+}
+
+static void bt_set_threshold(int db) {
+    s_bt_threshold = db;
+    s_bt_k_q8 = (uint32_t)(powf(10.0f, (float)db / 10.0f) * 256.0f + 0.5f);
+}
+
+static void bt_enter(void) {
+    s_save_mhz = s_center_mhz;
+    s_save_clock = s_clock;
+    s_save_gain = sdr_gain_is_agc() ? -1 : sdr_gain_get();
+
+    s_center_mhz = BT_CENTER_MHZ;
+    s_clock = BT_CLOCK;
+    apply_rate();
+    sdr_set_gain(BT_GAIN);
+    sdr_set_frequency(s_center_mhz);
+
+    memset(s_bt_occ, 0, sizeof(s_bt_occ));
+    memset(s_bt_wf, 0, sizeof(s_bt_wf));
+    s_bt_row_head = 0;
+    s_bt_row_us = 0;
+    s_bt_frames = s_bt_frames_win = s_bt_hits = s_bt_hits_win = 0;
+    s_bt_fps = s_bt_hps = 0;
+    s_bt_ch_min = 99;
+    s_bt_ch_max = 0;
+    s_bt_ch_sum = 0;
+    bt_set_threshold(s_bt_threshold);
+    s_bt_clipped = 0;
+    s_bt_last_ch = -1;
+    s_bt_draw_us = s_bt_log_us = 0;
+    s_freeze = false;
+    s_base_valid = false;
+    s_bt_mode = true;
+    printf("OK T 1 center=%u rate=%u gain=%d threshold=%d\n", s_center_mhz,
+           s_rate_hz / 1000000u, BT_GAIN, s_bt_threshold);
+}
+
+static void bt_exit(void) {
+    s_bt_mode = false;
+    s_center_mhz = s_save_mhz;
+    s_clock = s_save_clock;
+    apply_rate();
+    sdr_set_gain(s_save_gain);
+    sdr_set_frequency(s_center_mhz);
+    s_base_valid = false;
+    s_settle = 6;
+    printf("OK T 0 F=%u R=%u\n", s_center_mhz, s_rate_hz / 1000000u);
+}
+
 /* ----------------------------------------------------------------- console */
 
 static char s_cmd[64];
@@ -465,7 +782,7 @@ static void apply_rate(void) {
 }
 
 static void console_help(void) {
-    printf("cmds: f <mhz|up|dn|ch1|ch6|ch11|ch13> | r <16|40|80> | g hw|<n> | d <db> | m | z | p | i | h\n");
+    printf("cmds: f <mhz|up|dn|ch1|ch6|ch11|ch13> | r <16|40|80> | g hw|<n> | d <db> | m | z | t [db] | p | i | h\n");
 }
 
 static void console_exec(char *line) {
@@ -534,6 +851,20 @@ static void console_exec(char *line) {
         } else {
             printf("ERR db 10..100\n");
         }
+    } else if (cmd_is(line, "t")) {
+        int db = atoi(arg);
+        if (db >= 3 && db <= 40) {
+            bt_set_threshold(db);
+            printf("OK T TH=%d\n", s_bt_threshold);
+            return;
+        }
+        bool enter = !s_bt_mode;
+        if (cmd_is(arg, "on")) enter = true;
+        else if (cmd_is(arg, "off")) enter = false;
+        if (enter)
+            bt_enter();
+        else
+            bt_exit();
     } else if (cmd_is(line, "z")) {
         s_freeze = !s_freeze;
         printf("OK Z %d\n", s_freeze);
@@ -552,6 +883,10 @@ static void console_exec(char *line) {
             printf(" %d", FLOOR_MARGIN_DB + (v * s_db_range) / 255);
         }
         printf("\n");
+    } else if (cmd_is(line, "i") && s_bt_mode) {
+        printf("BTMODE F=%u R=%u GAIN=%d TH=%d FRAMES=%u HITS=%u CLIP=%u LASTCH=%d HEAP=%u\n",
+               s_center_mhz, s_rate_hz / 1000000u, sdr_gain_get(), s_bt_threshold, s_bt_frames,
+               s_bt_hits, s_bt_clipped, s_bt_last_ch, (unsigned)esp_get_free_heap_size());
     } else if (cmd_is(line, "i")) {
         printf("INFO F=%u R=%u AGC=%d GAIN=%d D=%d PEAK=%d.%d SNR=%d FLOOR=%d CLIP=%d HEAP=%u\n",
                s_center_mhz, s_rate_hz / 1000000u, sdr_gain_is_agc(), sdr_gain_get(), s_db_range,
@@ -640,6 +975,23 @@ void holo_app_start(void) {
 
     for (;;) {
         console_poll();
+
+        if (s_bt_mode) {
+            bt_step(&dc);
+            int64_t now = esp_timer_get_time();
+            if (now - s_bt_log_us >= 2000000) {
+                s_bt_log_us = now;
+                s_bt_fps = s_bt_frames_win / 2;
+                s_bt_hps = s_bt_hits_win / 2;
+                printf("BTSTAT %u %u %u ch=%u..%u avg=%u\n", s_bt_frames_win / 2,
+                       s_bt_hits_win / 2, s_bt_hits, s_bt_ch_min, s_bt_ch_max,
+                       s_bt_hits ? s_bt_ch_sum / s_bt_hits : 0);
+                s_bt_frames_win = 0;
+                s_bt_hits_win = 0;
+            }
+            vTaskDelay(1);
+            continue;
+        }
 
         if (s_freeze) {
             vTaskDelay(pdMS_TO_TICKS(50));
