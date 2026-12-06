@@ -77,6 +77,7 @@ static uint8_t *s_codes; /* bin-ordered power codes, FFT_N entries */
 static unsigned s_center_mhz = 2440;
 static unsigned s_clock = 1; /* dump clock: 0 = 16, 1 = 80, 2 = 40 MS/s */
 static unsigned s_rate_hz = 40000000u;
+static unsigned s_view_hz = 60000000u; /* displayed span, <= sample rate */
 static int s_db_range = DEFAULT_DB_RANGE;
 static bool s_hold_on;
 static bool s_freeze; /* pause acquisition so a photo shows one coherent frame */
@@ -351,6 +352,14 @@ static void fill_screen(uint16_t color) {
 }
 
 /* --------------------------------------------------------------------- loop */
+
+/* Map the 240 columns onto the displayed span: 60 MHz of an 80 MS/s capture
+ * shows 2410-2470 around a 2440 centre, with the quiet band edges trimmed. */
+static void setup_bins(void) {
+    unsigned view = s_view_hz < s_rate_hz ? s_view_hz : s_rate_hz;
+    float bins_per_px = (float)FFT_N * (float)view / (float)s_rate_hz / (float)W;
+    for (int x = 0; x <= W; x++) s_bin0[x] = (int)lrintf((x - W / 2) * bins_per_px);
+}
 
 static inline int16_t clamp16(int32_t v) {
     return v > 32767 ? 32767 : (v < -32768 ? -32768 : (int16_t)v);
@@ -805,7 +814,7 @@ static void apply_rate(void) {
 }
 
 static void console_help(void) {
-    printf("cmds: f <mhz|up|dn|ch1|ch6|ch11|ch13> | r <16|40|80> | g hw|<n> | d <db> | m | z | t [db] | p | i | h\n");
+    printf("cmds: f <mhz|up|dn|ch1|ch6|ch11|ch13> | r <16|40|80> | v <view mhz> | g hw|<n> | d <db> | m | z | t [db] | p | i | h\n");
 }
 
 static void console_exec(char *line) {
@@ -847,9 +856,11 @@ static void console_exec(char *line) {
             return;
         }
         apply_rate();
+        if (s_view_hz > s_rate_hz) s_view_hz = s_rate_hz;
+        setup_bins();
         s_base_valid = false;
         s_settle = 8;
-        printf("OK R %u\n", s_rate_hz / 1000000u);
+        printf("OK R %u V %u\n", s_rate_hz / 1000000u, s_view_hz / 1000000u);
     } else if (cmd_is(line, "g")) {
         if (cmd_is(arg, "hw") || cmd_is(arg, "agc") || !*arg) {
             sdr_set_gain(-1);
@@ -875,6 +886,18 @@ static void console_exec(char *line) {
             printf("OK D %d\n", s_db_range);
         } else {
             printf("ERR db 10..100\n");
+        }
+    } else if (cmd_is(line, "v")) {
+        int mhz = atoi(arg);
+        if (mhz >= 10 && mhz <= 80) {
+            s_view_hz = (unsigned)mhz * 1000000u;
+            if (s_view_hz > s_rate_hz) s_view_hz = s_rate_hz;
+            setup_bins();
+            s_base_valid = false;
+            s_settle = 2;
+            printf("OK V %u\n", s_view_hz / 1000000u);
+        } else {
+            printf("ERR view 10..80\n");
         }
     } else if (cmd_is(line, "t")) {
         int db = atoi(arg);
@@ -913,10 +936,10 @@ static void console_exec(char *line) {
                s_center_mhz, s_rate_hz / 1000000u, sdr_gain_get(), s_bt_threshold, s_bt_frames,
                s_bt_hits, s_bt_clipped, s_bt_last_ch, (unsigned)esp_get_free_heap_size());
     } else if (cmd_is(line, "i")) {
-        printf("INFO F=%u R=%u AGC=%d GAIN=%d D=%d PEAK=%d.%d SNR=%d FLOOR=%d CLIP=%d HEAP=%u\n",
-               s_center_mhz, s_rate_hz / 1000000u, sdr_gain_is_agc(), sdr_gain_get(), s_db_range,
-               s_peak_khz / 1000, (s_peak_khz % 1000) / 100, s_peak_db, s_floor_db, s_clipped,
-               (unsigned)esp_get_free_heap_size());
+        printf("INFO F=%u R=%u V=%u AGC=%d GAIN=%d D=%d PEAK=%d.%d SNR=%d FLOOR=%d CLIP=%d HEAP=%u\n",
+               s_center_mhz, s_rate_hz / 1000000u, s_view_hz / 1000000u, sdr_gain_is_agc(),
+               sdr_gain_get(), s_db_range, s_peak_khz / 1000, (s_peak_khz % 1000) / 100, s_peak_db,
+               s_floor_db, s_clipped, (unsigned)esp_get_free_heap_size());
     } else if (cmd_is(line, "h") || cmd_is(line, "?")) {
         console_help();
     } else {
@@ -1003,8 +1026,7 @@ void holo_app_start(void) {
 
     for (int j = 0; j < FFT_N; j++)
         s_window[j] = (int16_t)lrintf(16383.5f * (1.0f - cosf(2.0f * (float)M_PI * j / FFT_N)));
-    for (int x = 0; x <= W; x++)
-        s_bin0[x] = (int)lrintf((x - W / 2) * (float)FFT_N / W);
+    setup_bins();
 
     memset(s_wf, 0, sizeof(s_wf));
     memset(s_hold, 0, sizeof(s_hold));
