@@ -75,7 +75,7 @@ static uint8_t *s_codes; /* bin-ordered power codes, FFT_N entries */
 
 /* Tunables changed at runtime by the console. */
 static unsigned s_center_mhz = 2440;
-static unsigned s_clock = 1; /* dump clock: 0 = 16, 1 = 80, 2 = 40 MS/s */
+static unsigned s_clock = 2; /* dump clock: 0 = 16, 1 = 80, 2 = 40 MS/s */
 static unsigned s_rate_hz = 40000000u;
 static unsigned s_view_hz = 40000000u; /* displayed span, <= sample rate */
 static int s_db_range = DEFAULT_DB_RANGE;
@@ -137,7 +137,7 @@ static unsigned s_bt_fps, s_bt_hps;
 static unsigned s_bt_ch_min = 99, s_bt_ch_max = 0, s_bt_ch_sum;
 static int s_bt_last_ch = -1;
 static int64_t s_bt_draw_us, s_bt_log_us;
-static unsigned s_save_mhz = 2440, s_save_clock = 1;
+static unsigned s_save_mhz = 2440, s_save_clock = 2;
 static int s_save_gain = 56;
 
 static void apply_rate(void);
