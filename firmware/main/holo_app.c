@@ -81,6 +81,9 @@ static int s_db_range = DEFAULT_DB_RANGE;
 static bool s_hold_on;
 static bool s_freeze; /* pause acquisition so a photo shows one coherent frame */
 static bool s_clipped; /* last frame touched the ADC rails */
+static int s_gain_ceiling = 56; /* gain to return to after an automatic back-off */
+static int s_clip_run;
+static int64_t s_last_clip_us;
 static bool s_clip_recent; /* a frame was dropped recently */
 
 /* Per-frame measurement results. */
@@ -122,6 +125,7 @@ static uint32_t s_bt_k_q8 = 4058; /* 10^(threshold/10) * 256 */
 static uint32_t s_bt_disp[FFT_N]; /* power sum for the display path */
 static int s_bt_disp_n;
 static unsigned s_bt_clipped;
+static int s_bt_clip_run;
 static bool s_bt_mode;
 static uint8_t s_bt_occ[BT_CHANNELS];
 static unsigned s_bt_frames, s_bt_frames_win;
@@ -135,6 +139,8 @@ static int s_save_gain = 56;
 
 static void apply_rate(void);
 static void bt_draw(void);
+static void gain_backoff(void);
+static void gain_recover(int64_t now);
 
 
 /* ------------------------------------------------------------------ colours */
@@ -600,7 +606,17 @@ static void bt_step(spectrum_dc_t *dc) {
     int64_t t0 = esp_timer_get_time();
     int best_bin = 0, ch = -1;
     uint32_t score = 0;
+    unsigned clipped_before = s_bt_clipped;
     bt_capture(dc, &best_bin, &score, &ch);
+    if (s_bt_clipped != clipped_before) {
+        s_last_clip_us = t0;
+        if (++s_bt_clip_run >= 3) {
+            gain_backoff();
+            s_bt_clip_run = 0;
+        }
+    } else {
+        s_bt_clip_run = 0;
+    }
     s_bt_frames++;
     s_bt_frames_win++;
 
@@ -709,6 +725,7 @@ static void bt_enter(void) {
     s_clock = BT_CLOCK;
     apply_rate();
     sdr_set_gain(BT_GAIN);
+    s_gain_ceiling = BT_GAIN;
     sdr_set_frequency(s_center_mhz);
 
     memset(s_bt_occ, 0, sizeof(s_bt_occ));
@@ -736,6 +753,7 @@ static void bt_exit(void) {
     s_clock = s_save_clock;
     apply_rate();
     sdr_set_gain(s_save_gain);
+    s_gain_ceiling = s_save_gain;
     sdr_set_frequency(s_center_mhz);
     s_base_valid = false;
     s_settle = 6;
@@ -815,6 +833,8 @@ static void console_exec(char *line) {
         } else {
             int g = atoi(arg);
             if (sdr_set_gain(g)) {
+                s_gain_ceiling = g;
+                s_clip_run = 0;
                 s_base_valid = false;
                 s_settle = 8;
                 printf("OK G %d\n", g);
@@ -911,6 +931,30 @@ static void console_init(void) {
     uart_driver_install(UART_NUM_0, 1024, 0, 0, NULL, 0);
 }
 
+/* A nearby 2.4 GHz transmitter drives the ADC into clipping. Clipped frames
+ * are dropped (they smear energy across the band), so a high clip rate turns
+ * into a frozen display. Back off the manual gain instead, and creep back up
+ * once the band has been quiet for a while. */
+static void gain_backoff(void) {
+    if (sdr_gain_is_agc()) return;
+    int g = sdr_gain_get() - 4;
+    if (g < 10) g = 10;
+    if (g == sdr_gain_get()) return;
+    sdr_set_gain(g);
+    /* Park there: do not climb back automatically, or a permanently strong
+     * neighbour would make the gain oscillate (steady display wins). */
+    s_gain_ceiling = g;
+    s_base_valid = false;
+    s_settle = 2;
+}
+
+static void gain_recover(int64_t now) {
+    if (sdr_gain_is_agc()) return;
+    if (sdr_gain_get() >= s_gain_ceiling) return;
+    if (now - s_last_clip_us < 10000000) return; /* 10 s of calm */
+    sdr_set_gain(sdr_gain_get() + 1);
+}
+
 /* -------------------------------------------------------------------- start */
 
 void holo_app_start(void) {
@@ -962,6 +1006,7 @@ void holo_app_start(void) {
                 s_bt_log_us = now;
                 s_bt_fps = s_bt_frames_win / 2;
                 s_bt_hps = s_bt_hits_win / 2;
+                gain_recover(now);
                 printf("BTSTAT %u %u %u ch=%u..%u avg=%u\n", s_bt_frames_win / 2,
                        s_bt_hits_win / 2, s_bt_hits, s_bt_ch_min, s_bt_ch_max,
                        s_bt_hits ? s_bt_ch_sum / s_bt_hits : 0);
@@ -999,9 +1044,15 @@ void holo_app_start(void) {
         if (s_clipped) {
             clip_frames++;
             s_clip_recent = true;
+            s_last_clip_us = esp_timer_get_time();
+            if (++s_clip_run >= 2) {
+                gain_backoff();
+                s_clip_run = 0;
+            }
             vTaskDelay(1);
             continue;
         }
+        s_clip_run = 0;
 
         measure();
         memcpy(s_wf[s_wf_head], s_col, W);
@@ -1021,6 +1072,7 @@ void holo_app_start(void) {
         if (now - log_t0 >= 2000000) {
             log_t0 = now;
             s_clip_recent = false;
+            gain_recover(now);
             printf("[sdr] fps=%u capfail=%u clipped=%u F=%uM R=%uM pk=%d.%dM snr=%ddB nf=%d min=%d max=%d heap=%u\n",
                    fps, capture_fail, clip_frames, s_center_mhz, s_rate_hz / 1000000u,
                    s_peak_khz / 1000, (s_peak_khz % 1000) / 100, s_peak_db, s_floor_db, s_min_db,
