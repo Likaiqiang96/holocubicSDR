@@ -319,7 +319,8 @@ static void draw_spectrum(void) {
             /* Peak marker: dashed vertical line one pixel wide. */
             if ((r & 3) == 0) dst[s_peak_col] = C_PEAK;
             else if (dst[s_peak_col] == C_BG) dst[s_peak_col] = C_MARK;
-            dst[W / 2] = C_MARK;
+            /* DC/LO centre: a dim tick every 8 rows, not a solid line. */
+            if ((r & 7) == 0) dst[W / 2] = C_MARK;
         }
         holo_display_write_pixels(s_batch, (size_t)n * W);
     }
@@ -334,7 +335,6 @@ static void draw_waterfall(void) {
             const uint8_t *row = s_wf[(s_wf_head - 1 - r + 2 * WF_H) % WF_H];
             uint16_t *dst = &s_batch[n * W];
             for (int x = 0; x < W; x++) dst[x] = jet(row[x]);
-            dst[W / 2] = rgb565(110, 110, 110);
         }
         holo_display_write_pixels(s_batch, (size_t)n * W);
     }
@@ -703,7 +703,6 @@ static void bt_draw(void) {
             const uint8_t *row = s_wf[(s_wf_head - 1 - r + 2 * WF_H) % WF_H];
             uint16_t *dst = &s_batch[n * W];
             for (int x = 0; x < W; x++) dst[x] = jet(row[x]);
-            dst[W / 2] = rgb565(110, 110, 110);
         }
         holo_display_write_pixels(s_batch, (size_t)n * W);
     }
