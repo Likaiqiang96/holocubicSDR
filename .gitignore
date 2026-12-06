@@ -1,0 +1,34 @@
+# ESP-IDF / GCC / ninja / python env: several hundred MB, install separately
+/toolchain/
+
+# Upstream reference checkouts kept for study only
+/_refs/
+
+# Personal lab notebook (contains local credentials and network details)
+/进度记忆.md
+
+# Build outputs and generated config
+/firmware/build/
+/firmware/sdkconfig
+/firmware/sdkconfig.old
+/firmware/dependencies.lock
+
+# Upstream esp-sdr CI (this fork does not use it; would fail without submodules)
+/firmware/.github/
+/firmware/.gitmodules
+
+# Locally built helper binaries and raw screenshots
+/tools/a33cam/cap
+/tools/a33cam/ctl2
+/tools/a33cam/slog
+/tools/a33cam/usbreset
+/tools/a33cam/*.png
+
+# Python / editor / OS junk
+__pycache__/
+*.py[cod]
+.venv/
+.vscode/
+.idea/
+*.swp
+.DS_Store
