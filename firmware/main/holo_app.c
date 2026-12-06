@@ -486,7 +486,7 @@ static void measure(void) {
 /* AVG_CAPTURES acquisitions -> window -> FFT -> power average -> codes. */
 static bool process_one_frame(spectrum_dc_t *dc) {
     memset(s_accum, 0, sizeof(s_accum));
-    int peak = 0;
+    int peak = 0, clip_samples = 0;
 
     for (int pass = 0; pass < AVG_CAPTURES; pass++) {
         unsigned elapsed = 0;
@@ -499,6 +499,8 @@ static bool process_one_frame(spectrum_dc_t *dc) {
             int ai = i < 0 ? -i : i, aq = q < 0 ? -q : q;
             if (ai > peak) peak = ai;
             if (aq > peak) peak = aq;
+            if (ai >= CLIP_LEVEL) clip_samples++;
+            if (aq >= CLIP_LEVEL) clip_samples++;
             s_fft[2 * j] = clamp16((i * s_window[j]) >> 9);
             s_fft[2 * j + 1] = clamp16((q * s_window[j]) >> 9);
         }
@@ -521,7 +523,8 @@ static bool process_one_frame(spectrum_dc_t *dc) {
     }
 
     for (int b = 0; b < FFT_N; b++) s_codes[b] = spectrum_power_code(s_accum[b] / AVG_CAPTURES);
-    s_clipped = peak >= CLIP_LEVEL;
+    /* A few rail samples are normal; a real overload saturates many. */
+    s_clipped = clip_samples >= 16;
     return true;
 }
 
@@ -548,17 +551,19 @@ static void bt_capture(spectrum_dc_t *dc, int *peak_bin, uint32_t *peak_score, i
     if (!sdr_capture_raw(FFT_N, BT_CLOCK, &elapsed)) return;
     const uint32_t *w = sdr_samples();
 
-    int peak_sample = 0;
+    int peak_sample = 0, clip_samples = 0;
     for (int j = 0; j < FFT_N; j++) {
         int32_t i = ((int32_t)(w[j] << 22)) >> 22;
         int32_t q = ((int32_t)(w[j] << 12)) >> 22;
         int ai = i < 0 ? -i : i, aq = q < 0 ? -q : q;
         if (ai > peak_sample) peak_sample = ai;
         if (aq > peak_sample) peak_sample = aq;
+        if (ai >= CLIP_LEVEL) clip_samples++;
+        if (aq >= CLIP_LEVEL) clip_samples++;
         s_fft[2 * j] = clamp16((i * s_window[j]) >> 9);
         s_fft[2 * j + 1] = clamp16((q * s_window[j]) >> 9);
     }
-    if (peak_sample >= CLIP_LEVEL) {
+    if (clip_samples >= 16) {
         s_bt_clipped++;
         return;
     }
@@ -953,13 +958,10 @@ static void console_init(void) {
  * once the band has been quiet for a while. */
 static void gain_backoff(void) {
     if (sdr_gain_is_agc()) return;
-    int g = sdr_gain_get() - 4;
+    int g = sdr_gain_get() - 2;
     if (g < 10) g = 10;
     if (g == sdr_gain_get()) return;
     sdr_set_gain(g);
-    /* Park there: do not climb back automatically, or a permanently strong
-     * neighbour would make the gain oscillate (steady display wins). */
-    s_gain_ceiling = g;
     s_base_valid = false;
     s_settle = 2;
 }
@@ -967,7 +969,7 @@ static void gain_backoff(void) {
 static void gain_recover(int64_t now) {
     if (sdr_gain_is_agc()) return;
     if (sdr_gain_get() >= s_gain_ceiling) return;
-    if (now - s_last_clip_us < 10000000) return; /* 10 s of calm */
+    if (now - s_last_clip_us < 15000000) return; /* 15 s of calm */
     sdr_set_gain(sdr_gain_get() + 1);
 }
 
