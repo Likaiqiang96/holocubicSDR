@@ -74,8 +74,8 @@ static int16_t *s_window;
 static uint8_t *s_codes; /* bin-ordered power codes, FFT_N entries */
 
 /* Tunables changed at runtime by the console. */
-static unsigned s_center_mhz = 2437;
-static unsigned s_clock = 2; /* dump clock: 0 = 16, 1 = 80, 2 = 40 MS/s */
+static unsigned s_center_mhz = 2440;
+static unsigned s_clock = 1; /* dump clock: 0 = 16, 1 = 80, 2 = 40 MS/s */
 static unsigned s_rate_hz = 40000000u;
 static int s_db_range = DEFAULT_DB_RANGE;
 static bool s_hold_on;
@@ -134,7 +134,7 @@ static unsigned s_bt_fps, s_bt_hps;
 static unsigned s_bt_ch_min = 99, s_bt_ch_max = 0, s_bt_ch_sum;
 static int s_bt_last_ch = -1;
 static int64_t s_bt_draw_us, s_bt_log_us;
-static unsigned s_save_mhz = 2437, s_save_clock = 2;
+static unsigned s_save_mhz = 2440, s_save_clock = 1;
 static int s_save_gain = 56;
 
 static void apply_rate(void);
@@ -397,7 +397,9 @@ static void measure(void) {
      * this per-frame reference cancels such jumps in a single frame. Ten
      * percent keeps the reference in genuinely quiet spectrum even when a
      * wide 20 MHz channel occupies half of the 40 MHz span. */
-    int target = W / 10, acc = 0, ref = 0;
+    /* Wide view: reference on the median so the whole 80 MHz band (with a
+     * 100 dB filter roll-off at the edges) does not saturate the middle. */
+    int target = (s_clock == 1) ? (W * 95 / 100) : W / 10, acc = 0, ref = 0;
     for (int c = 0; c < 256; c++) {
         acc += s_hist[c];
         if (acc >= target) {
@@ -405,13 +407,28 @@ static void measure(void) {
             break;
         }
     }
+    const int disp_span = (s_clock == 1) ? 60 : s_db_range;
+    if (s_clock == 1) {
+        /* Anchor the wide view at the 95th percentile and put the scale bottom
+         * one display range below it, so the channel structure sits mid-screen
+         * instead of clipping at the top. The 80 MHz band spans ~80 dB (filter
+         * roll-off plus strong WiFi), hence the wider fixed range. */
+        ref -= (disp_span - FLOOR_MARGIN_DB);
+        if (ref < 0) ref = 0;
+    }
     s_floor_db = ref;
 
     /* Bring the normalized level to a fixed nominal value so the baseline
      * arithmetic stays inside uint8_t. */
     for (int x = 0; x < W; x++) col[x] = col[x] - ref + 128;
 
-    if (!s_base_valid) {
+    if (s_clock == 1) {
+        /* 80 MHz wide view: a flat per-frame reference keeps the band shape
+         * (and therefore every WiFi channel) visible. The adaptive per-column
+         * baseline would absorb the static channels after a couple of seconds. */
+        for (int x = 0; x < W; x++) s_base[x] = 128;
+        s_base_valid = true;
+    } else if (!s_base_valid) {
         for (int x = 0; x < W; x++) s_base[x] = (uint8_t)col[x];
         s_base_valid = true;
     } else {
@@ -427,7 +444,7 @@ static void measure(void) {
         }
     }
 
-    int span = s_db_range;
+    int span = disp_span;
     int best_excess = -128, peak_col = W / 2;
     for (int x = 0; x < W; x++) {
         int ex = col[x] - s_base[x];

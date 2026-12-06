@@ -12,6 +12,7 @@ the receiver straight off the WiFi PHY (no external SDR chip).
   `capture → FFT → 显示` 闭环。
 - 显示 / 命令行 / 测量逻辑是本仓库新增的：`firmware/main/holo_app.c`。
 - 2048 点 FFT，16 / 40 / 80 MS/s 三档采样率，约 22 fps。
+- 默认 **2440 MHz / 80 MS/s**，一屏覆盖 2400–2480 MHz（全部 2.4 GHz 信道）。
 - 串口命令行可调中心频率、采样率、增益、色阶，并导出频谱数值。
 - 内置蓝牙/突发观察模式：80 MS/s 全 ISM 带宽，约 190 次采集/秒，突发瀑布显示在下 1/3 屏。
 
@@ -105,16 +106,19 @@ python -m esptool --chip esp32 -p socket://<bridge-ip>:4002 -b 460800 \
 
 ```
 y   0..21    状态栏：
-              2437M 40M/S 22FPS        G56 / AGC
-              PK 2440.6 +15DB  CLP NF 6  HLD
-y  22..111   频谱（90 px，底噪相对 dB 色阶）
+              2440M 80M/S 22FPS        G56 / AGC
+              PK 2442.3 +57DB  CLP NF 0  HLD
+y  22..111   频谱（90 px，默认整个 2400–2480 段）
 y 112..239   瀑布（128 px，新数据在顶部，约 22 行/s）
 ```
 
 - `PK`：峰值频率与高出局部底噪的 dB
 - `CLP`：最近有采集因 ADC 削顶被丢弃。靠近强 WiFi 源时增益会被**自动下调**
   （连续削顶每 2 帧降 4 dB，停在刚好不削顶的水平；离开后可 `g 56` 恢复）
-- `NF`：本帧 10% 分位参考电平（power code，单位 = 20·log10(power)）
+- `NF`：本帧 10% 分位参考电平（power code，单位 = 20·log10(power)）。
+  宽屏（80 MS/s）下是 95% 分位往下 60 dB 的标尺底
+- 宽屏模式里整段跨度接近 80 dB（模拟滤波器两端陡降 + 中间强 WiFi），所以用固定的
+  60 dB 量程；中间信道强时会顶到色阶上限，想看细节可以 `r 40` + `f 2437`
 - `HLD`：max-hold 开；`G56` / `AGC`：手动增益码 / 硬件 AGC
 
 ### 蓝牙 / 突发观察模式（`t`）
